@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PR Monitor Dashboard</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; margin: 2rem; }
+    header { display: flex; align-items: baseline; gap: 1rem; }
+    h1 { margin: 0; font-size: 1.5rem; }
+    .muted { color: #666; }
+    .grid { display: grid; grid-template-columns: 200px 1fr; gap: .5rem 1rem; align-items: center; max-width: 900px; }
+    .card { border: 1px solid #ccc; border-radius: 8px; padding: 1rem; margin-top: 1rem; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    footer { margin-top: 2rem; font-size: .9rem; color: #666; }
+    .error { color: #c62828; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>PR Monitor Dashboard</h1>
+    <span class="muted" id="last-updated">Loading…</span>
+    <div style="margin-left:auto; display:flex; gap:.5rem; align-items:center;">
+      <label for="pr-select" class="muted">PR:</label>
+      <select id="pr-select"></select>
+    </div>
+  </header>
+
+  <section class="card">
+    <div class="grid">
+      <div>Repo</div><div id="repo">—</div>
+      <div>PR</div><div><a id="pr-link" href="#" target="_blank">—</a></div>
+      <div>Labels</div><div id="labels">—</div>
+      <div>Review requests</div><div id="reviews">—</div>
+      <div>Counts</div><div id="counts">—</div>
+      <div>Last run</div><div id="last-run">—</div>
+      <div>Last ping at</div><div id="last-ping">—</div>
+      <div>Action</div><div id="action">—</div>
+      <div>Threshold (hours)</div><div id="threshold">—</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2 style="margin-top:0">History</h2>
+    <canvas id="history-chart" height="120"></canvas>
+    <div class="muted" style="margin-top:.5rem">Shows label/review counts over time for selected PR</div>
+  </section>
+
+  <section class="card">
+    <h2 style="margin-top:0">Raw JSON</h2>
+    <pre id="raw" style="overflow:auto; max-height:300px; background:#f6f8fa; padding:1rem; border-radius:6px;"></pre>
+  </section>
+
+  <footer>
+    Auto-refreshes every 30 seconds. Data source: <code>./data/pr-monitor-summary.json</code> & <code>./data/pr-monitor-history.json</code> written by <code>pr-monitor.ps1</code>.
+  </footer>
+
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script>
+    async function loadSummary() {
+      try {
+        const [summaryRes, historyRes] = await Promise.all([
+          fetch('./data/pr-monitor-summary.json', { cache: 'no-store' }),
+          fetch('./data/pr-monitor-history.json', { cache: 'no-store' })
+        ]);
+        if (!summaryRes.ok) throw new Error('Failed to fetch summary: ' + summaryRes.status);
+        const data = await summaryRes.json();
+        let history = [];
+        if (historyRes.ok) { history = await historyRes.json(); }
+        document.getElementById('repo').textContent = data.repo;
+        const prLink = document.getElementById('pr-link');
+        prLink.textContent = `#${data.prNumber}`;
+        prLink.href = data.url;
+        document.getElementById('labels').textContent = (data.labels && data.labels.length) ? data.labels.join(', ') : 'none';
+        document.getElementById('reviews').textContent = (data.reviews && data.reviews.length) ? data.reviews.join(', ') : 'none';
+        document.getElementById('counts').textContent = `labels=${data.labelCount} reviews=${data.reviewCount}`;
+        document.getElementById('last-run').textContent = data.lastRun || '—';
+        document.getElementById('last-ping').textContent = data.lastPingAt || '—';
+        document.getElementById('action').textContent = data.action || '—';
+        document.getElementById('threshold').textContent = data.thresholdHours ?? '—';
+        document.getElementById('raw').textContent = JSON.stringify(data, null, 2);
+        document.getElementById('last-updated').textContent = 'Updated: ' + new Date().toLocaleString();
+
+        // Build PR selector from history
+        const select = document.getElementById('pr-select');
+        const uniquePRs = Array.from(new Set(history.map(h => `${h.repo}#${h.prNumber}`)));
+        const defaultKey = `${data.repo}#${data.prNumber}`;
+        select.innerHTML = uniquePRs.map(key => `<option value="${key}" ${key===defaultKey?'selected':''}>${key}</option>`).join('');
+        if (!uniquePRs.includes(defaultKey)) {
+          select.innerHTML = `<option value="${defaultKey}" selected>${defaultKey}</option>` + select.innerHTML;
+        }
+        const key = select.value;
+        const [selRepo, selPrStr] = key.split('#');
+        const selPr = Number(selPrStr);
+        const series = history.filter(h => h.repo===selRepo && h.prNumber===selPr);
+        // Prepare chart data
+        const labelsTime = series.map(s => new Date(s.lastRun));
+        const labelCounts = series.map(s => s.labelCount);
+        const reviewCounts = series.map(s => s.reviewCount);
+        renderChart(labelsTime, labelCounts, reviewCounts);
+      } catch (err) {
+        document.getElementById('last-updated').textContent = 'Error: ' + err.message;
+        document.getElementById('last-updated').classList.add('error');
+      }
+    }
+    let chart;
+    function renderChart(times, labelCounts, reviewCounts) {
+      const ctx = document.getElementById('history-chart');
+      if (!chart) {
+        chart = new Chart(ctx, {
+          type: 'line',
+          data: {
+            labels: times.map(t => t.toLocaleString()),
+            datasets: [
+              { label: 'Labels', data: labelCounts, borderColor: '#1f77b4', backgroundColor: 'rgba(31,119,180,0.1)', tension: .2 },
+              { label: 'Review Requests', data: reviewCounts, borderColor: '#ff7f0e', backgroundColor: 'rgba(255,127,14,0.1)', tension: .2 }
+            ]
+          },
+          options: { responsive: true, maintainAspectRatio: false }
+        });
+      } else {
+        chart.data.labels = times.map(t => t.toLocaleString());
+        chart.data.datasets[0].data = labelCounts;
+        chart.data.datasets[1].data = reviewCounts;
+        chart.update();
+      }
+    }
+    document.getElementById('pr-select').addEventListener('change', loadSummary);
+    loadSummary();
+    setInterval(loadSummary, 30000);
+  </script>
+</body>
+</html>
